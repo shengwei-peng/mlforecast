@@ -730,10 +730,10 @@ class TimeSeries:
             new_groups: Mask over the updated id order marking series that
                 didn't exist before this update.
         """
-        cores = self._stateful_cores()
-        if not cores:
+        tfms = self._stateful_tfms()
+        if not tfms:
             return
-        max_lag = max(core.lag for core in cores)
+        max_lag = max(tfm._core_tfm.lag for tfm in tfms)
         dtype = self.ga.data.dtype
         offsets = np.append(0, counts.cumsum())
         existing = ~new_groups
@@ -767,36 +767,59 @@ class TimeSeries:
                 # updates advance every group, so restore the ones that ran out
                 # of appended values
                 done = existing_counts <= j
-                for core in cores:
+                for tfm in tfms:
+                    core = tfm._core_tfm
                     kept = core.stats_[done].copy()
-                    core.update(step)
+                    kept_unseeded = (
+                        tfm._unseeded[done].copy()
+                        if tfm._unseeded is not None
+                        else None
+                    )
+                    tfm.update(step)
                     # some transforms rebind stats_ instead of updating in place
                     core.stats_[done] = kept
+                    if kept_unseeded is not None and tfm._unseeded is not None:
+                        tfm._unseeded[done] = kept_unseeded
         # a fit over at most ``lag`` values consumes none of them, and
         # coreforecast leaves stats_ uninitialized until it consumes one, so
         # those series (and every new one) take their state from a transform
         # over their whole history, which is what a fit would have produced. The
         # trim keeps every serie it touches longer than the lag, so a short one
         # is always a serie we still hold in full.
-        for core in cores:
+        for tfm in tfms:
+            core = tfm._core_tfm
             if new_groups.any():
                 stats = np.empty(
                     (counts.size, *core.stats_.shape[1:]), dtype=core.stats_.dtype
                 )
                 stats[existing] = core.stats_
                 core.stats_ = stats
+                if tfm._unseeded is not None:
+                    unseeded = np.ones(counts.size, dtype=bool)
+                    unseeded[existing] = tfm._unseeded
+                    tfm._unseeded = unseeded
             fresh = stored_lens <= core.lag
             if not fresh.any():
                 continue
             # self.ga already holds the appended values
             sub = self.ga.take(np.flatnonzero(fresh))
+            sub_ga = CoreGroupedArray(sub.data, sub.indptr)
             primed = copy.deepcopy(core)
-            primed.transform(CoreGroupedArray(sub.data, sub.indptr))
+            primed.transform(sub_ga)
             core.stats_[fresh] = primed.stats_
+            if tfm._unseeded is not None:
+                tfm._unseeded[fresh] = _unseeded_from_ga(sub_ga, core.lag)
 
     def _lag_transform_snapshots(self) -> Tuple[List[Any], Dict[Tuple, Any]]:
         """State that ``update`` advances in place, to restore it on failure."""
-        cores = [(core, core.stats_.copy()) for core in self._stateful_cores()]
+        cores = [
+            (
+                tfm,
+                tfm._core_tfm.stats_.copy(),
+                tfm._unseeded.copy() if tfm._unseeded is not None else None,
+            )
+            for tfm in self._stateful_tfms()
+        ]
         leaves_by_key = self._get_pooled_tfms()
         pooled = {
             key: (
@@ -814,8 +837,9 @@ class TimeSeries:
         self, snaps: Tuple[List[Any], Dict[Tuple, Any]]
     ) -> None:
         cores, pooled = snaps
-        for core, stats in cores:
-            core.stats_ = stats
+        for tfm, stats, unseeded in cores:
+            tfm._core_tfm.stats_ = stats
+            tfm._unseeded = unseeded
         for key, (snap, inners) in pooled.items():
             self._pooled_states[key].restore(snap)
             for leaf, inner in inners:
