@@ -53,7 +53,7 @@ from .data_validation import _index_to_series, _validate_no_null_times
 from .date_features import _DUMMY_ALIASES, CalendarFeature
 from .grouped_array import GroupedArray, _gather_idxs
 from .hooks import _SpanResult
-from .lag_transforms import Lag, _BaseLagTransform
+from .lag_transforms import Lag, _BaseLagTransform, _unseeded_from_ga
 from .pooled import (
     PooledState,
     base_channels,
@@ -630,11 +630,15 @@ class TimeSeries:
 
     def _stateful_cores(self) -> List[Any]:
         """Inner coreforecast transforms that carry a per-group accumulator."""
+        return [tfm._core_tfm for tfm in self._stateful_tfms()]
+    
+    def _stateful_tfms(self) -> List[_BaseLagTransform]:
+        """Leaf lag transforms whose inner coreforecast transform carries ``stats_``."""
         return [
-            core
+            leaf
             for tfm in self._get_local_tfms(self.transforms).values()
             if isinstance(tfm, _BaseLagTransform)
-            for core in tfm._stateful_core_tfms()
+            for leaf in tfm._stateful_leaf_tfms()
         ]
 
     def _apply_keep_last_n(self) -> None:
