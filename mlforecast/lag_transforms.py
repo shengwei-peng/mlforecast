@@ -49,6 +49,20 @@ def _configured_lag_samples(tfm) -> int:
     return core.lag
 
 
+def _unseeded_from_ga(ga: CoreGroupedArray, lag: int) -> np.ndarray:
+    """Return a per-group mask of groups with no non-NaN lagged observations yet."""
+    lengths = np.diff(ga.indptr)
+    unseeded = lengths <= lag
+    if unseeded.all() or not np.isnan(ga.data).any():
+        return unseeded
+    for i in np.flatnonzero(~unseeded):
+        start = ga.indptr[i]
+        end = ga.indptr[i + 1] - lag
+        if np.isnan(ga.data[start:end]).all():
+            unseeded[i] = True
+        return unseeded
+
+
 def _normalize_columns(columns):
     if columns is None:
         return None
@@ -81,6 +95,9 @@ class _BaseLagTransform(BaseEstimator):
     _requires_id_in_key: bool = False
     # warned at fit when the key has a dynamic column
     _dynamic_key_warning: Optional[str] = None
+    # per-group mask of stateful accumulators that have not yet seen a non-NaN
+    # lagged observation (set by ``transform``, consumed by ``update``)
+        _unseeded: Optional[np.ndarray] = None
 
     def __setstate__(self, state):
         # partition_by was renamed to bucket_by, so the old value would be ignored
@@ -220,10 +237,29 @@ class _BaseLagTransform(BaseEstimator):
         return self._core_tfm.lag
 
     def transform(self, ga: CoreGroupedArray) -> np.ndarray:
-        return self._core_tfm.transform(ga)
+        out = self._core_tfm.transform(ga)
+        if hasattr(self._core_tfm, "stats_"):
+            self._unseeded = _unseeded_from_ga(ga, self._core_tfm.lag)
+        return out
 
     def update(self, ga: CoreGroupedArray) -> np.ndarray:
-        return self._core_tfm.update(ga)
+        core = self._core_tfm
+        unseeded = self._unseeded
+        if unseeded is None or not unseeded.any() or not hasattr(core, "stats_"):
+            return core.update(ga)
+        x = ga._index_from_end(core._update_lag)
+        seed = unseeded & (np.diff(ga.indptr) >= core.lag) & ~np.isnan(x)
+        if not seed.any():
+            return core.update(ga)
+        if isinstance(core, (core_tfms.ExpandingMean, core_tfms.ExpandingStd)):
+            core.stats_[seed] = 0.0
+            out = core.update(ga)
+        else:
+            out = core.update(ga)
+            core.stats_[seed] = x[seed]
+            out[seed] = x[seed]
+        self._unseeded = unseeded & ~seed
+        return out
 
     def take(self, idxs: np.ndarray) -> "_BaseLagTransform":
         out = copy.deepcopy(self)
@@ -233,6 +269,8 @@ class _BaseLagTransform(BaseEstimator):
             # only `lag` is ever read off `_core_tfm`
             return out
         out._core_tfm = self._core_tfm.take(idxs)
+        if self._unseeded is not None:
+            out._unseeded = self._unseeded[idxs].copy()
         return out
 
     def _stateful_core_tfms(self) -> List[Any]:
@@ -249,12 +287,28 @@ class _BaseLagTransform(BaseEstimator):
             return [core]
         return []
 
+    def _stateful_leaf_tfms(self) -> List["_BaseLagTransform"]:
+        """Leaf wrapper transforms whose ``_core_tfm`` carries a ``stats_`` accumulator."""
+        core = getattr(self, "_core_tfm", None)
+        if core is not None and hasattr(core, "stats_"):
+            return [self]
+        return []
+
     @staticmethod
     def stack(transforms: Sequence["_BaseLagTransform"]) -> "_BaseLagTransform":
         out = copy.deepcopy(transforms[0])
         out._core_tfm = transforms[0]._core_tfm.stack(
             [tfm._core_tfm for tfm in transforms]
         )
+        if any(tfm._unseeded is not None for tfm in transforms):
+            out._unseeded = np.concatenate(
+                [
+                    tfm._unseeded
+                    if tfm._unseeded is not None
+                    else np.zeros(tfm._core_tfm.stats_.shape[0], dtype=bool)
+                    for tfm in transforms
+                ]
+            )
         return out
 
     @property
@@ -850,6 +904,9 @@ class Combine(_BaseLagTransform):
 
     def _stateful_core_tfms(self) -> List[Any]:
         return self.tfm1._stateful_core_tfms() + self.tfm2._stateful_core_tfms()
+
+    def _stateful_leaf_tfms(self) -> List["_BaseLagTransform"]:
+        return self.tfm1._stateful_leaf_tfms() + self.tfm2._stateful_leaf_tfms()
 
     @staticmethod
     def stack(transforms: Sequence["Combine"]) -> "Combine":
