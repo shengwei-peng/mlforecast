@@ -60,7 +60,7 @@ def _unseeded_from_ga(ga: CoreGroupedArray, lag: int) -> np.ndarray:
         end = ga.indptr[i + 1] - lag
         if np.isnan(ga.data[start:end]).all():
             unseeded[i] = True
-        return unseeded
+    return unseeded
 
 
 def _normalize_columns(columns):
@@ -97,7 +97,7 @@ class _BaseLagTransform(BaseEstimator):
     _dynamic_key_warning: Optional[str] = None
     # per-group mask of stateful accumulators that have not yet seen a non-NaN
     # lagged observation (set by ``transform``, consumed by ``update``)
-        _unseeded: Optional[np.ndarray] = None
+    _unseeded: Optional[np.ndarray] = None
 
     def __setstate__(self, state):
         # partition_by was renamed to bucket_by, so the old value would be ignored
