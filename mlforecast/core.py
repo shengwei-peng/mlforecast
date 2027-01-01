@@ -631,7 +631,7 @@ class TimeSeries:
     def _stateful_cores(self) -> List[Any]:
         """Inner coreforecast transforms that carry a per-group accumulator."""
         return [tfm._core_tfm for tfm in self._stateful_tfms()]
-    
+
     def _stateful_tfms(self) -> List[_BaseLagTransform]:
         """Leaf lag transforms whose inner coreforecast transform carries ``stats_``."""
         return [
